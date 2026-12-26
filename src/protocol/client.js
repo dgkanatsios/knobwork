@@ -280,11 +280,9 @@ export class ReactorClient {
   // Writes all 15 variants of an amp bank: variant 0 in full, then 1-14 as differences. Only the banks the official
   // app writes are allowed: a slot's bank (10-17) and the working bank (7F), never the built-in amps (00-05).
   async uploadAmpBank(bank, variants) {
-    if (!isWritableBank(bank)) throw new RangeError(`refusing to write amp bank ${bank}`);
-    if (!parseAmp(variants[0]).checksumOk) throw new Error('refusing to upload amp data that fails its checksum');
-    const batch = buildAmpBatch(bank, variants);
-    await this.send(Requests.uploadAmp(withHeader(variants[0], bank, 0)), { timeout: this.uploadTimeout });
-    await this.send(Requests.uploadAmp(batch), { timeout: this.uploadTimeout });
+    for (const message of ampBankMessages(bank, variants)) {
+      await this.send(Requests.uploadAmp(message), { timeout: this.uploadTimeout });
+    }
   }
 
   // Loads a preset and its amp into the temporary slot and makes it current (what the app does for library and
@@ -355,14 +353,13 @@ export class ReactorClient {
 
   // Stores the current preset (with its edits) and its amp into a slot, like the app's save, optionally under a new
   // name, then reads the slot back to check it (verify: false skips that). When the target is not the current slot, it
-  // then selects the target, so the stored copy becomes current.
-  async saveCurrent(slot, { name, verify = true } = {}) {
+  // then selects the target, so the stored copy becomes current. beforeWrite gets the preset that was read, just before
+  // the first write; if it throws, nothing is written.
+  async saveCurrent(slot, { name, verify = true, beforeWrite } = {}) {
     if (!isStoredSlot(slot)) throw new RangeError(`no preset slot ${slot}`);
     const { current, blob, preset, ampVariants } = await this.currentWithAmp();
     const upload = name === undefined || name === preset.name ? blob : serializePreset({ ...preset, name });
-    await this.uploadPreset(upload, slot);
-    await this.uploadAmpBank(0x10 + slot, ampVariants);
-    if (verify) await this.verifySlot(slot, upload, ampVariants);
+    await this.writeSlot(slot, upload, ampVariants, { verify, beforeWrite: () => beforeWrite?.(preset) });
     if (current.slot !== slot) await this.selectPreset(slot);
   }
 
@@ -372,12 +369,15 @@ export class ReactorClient {
     return { slot, blob: await this.presetBlob(slot), ampVariants: await this.ampBank(0x10 + slot) };
   }
 
-  // Writes a preset and its amp variants into a slot (e.g. a backup) and checks them.
-  async writeSlot(slot, blob, ampVariants) {
+  // Writes a preset and its amp variants into a slot (e.g. a backup) and checks them. The amp data is checked before the
+  // preset is written, so that a slot is not left with a new preset and its old amp.
+  async writeSlot(slot, blob, ampVariants, { verify = true, beforeWrite } = {}) {
     if (!isStoredSlot(slot)) throw new RangeError(`no preset slot ${slot}`);
+    ampBankMessages(0x10 + slot, ampVariants);
+    await beforeWrite?.();
     await this.uploadPreset(blob, slot);
     await this.uploadAmpBank(0x10 + slot, ampVariants);
-    await this.verifySlot(slot, blob, ampVariants);
+    if (verify) await this.verifySlot(slot, blob, ampVariants);
   }
 
   // Reads a slot back and throws unless it holds exactly this preset and these amp variants.
@@ -403,6 +403,23 @@ const isWritableBank = (bank) => Number.isInteger(bank) && ((bank >= 0x10 && ban
 
 function checkSlot(slot) {
   if (!(isStoredSlot(slot) || slot === TEMP_SLOT)) throw new RangeError(`no preset slot ${slot}`);
+}
+
+// The messages that write the 15 variants of an amp bank: variant 0 in full, then 1-14 as differences from it. Throws if
+// the data cannot be written.
+function ampBankMessages(bank, variants) {
+  if (!isWritableBank(bank)) throw new RangeError(`refusing to write amp bank ${bank}`);
+  if (!parseAmp(variants[0]).checksumOk) throw new Error('refusing to upload amp data that fails its checksum');
+  const first = withHeader(variants[0], bank, 0);
+  try {
+    return [first, buildAmpBatch(bank, variants)];
+  } catch (e) {
+    if (variants.length !== VARIANTS) throw e;
+    // A slot can hold another amp in variant 0 than in 1-14. Then 1-14 are written as differences from variant 1, and
+    // variant 0 last: writing it alone leaves the others as they are (docs/protocol.md, section 8).
+    const base = withHeader(variants[1], bank, 0);
+    return [base, buildAmpBatch(bank, [base, ...variants.slice(1)]), first];
+  }
 }
 
 // Checks a request and returns a frozen copy, so that what is sent is exactly what was checked. Only reads (02) and the

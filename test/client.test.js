@@ -197,6 +197,38 @@ test('a backup of a slot can be written back after a save', async () => {
   amp.banks.get(0x17).forEach((v, i) => assert.equal(toHex(v), toHex(bank17()[i]), `variant ${i}`));
 });
 
+test('nothing is written to a slot when its amp data cannot be written', async () => {
+  const { amp, client } = connect();
+  const variants = bank17();
+  variants[7] = serializeAmp({ ...parseAmp(variants[7]), name: 'Other Amp' });
+  await assert.rejects(client.writeSlot(2, presetFixture(3), variants), /variant 7 differs from variant 0/);
+  assert.equal(amp.writes.length, 0);
+});
+
+test('a slot that holds another amp in variant 0 than in 1-14 can be backed up and put back', async () => {
+  const { amp, client } = connect();
+  const mixed = [serializeAmp({ ...parseAmp(bank17()[0]), name: 'Other Amp' }), ...bank17().slice(1)];
+  amp.banks.set(0x17, mixed.slice());
+  const backup = await client.backupSlot(7);
+  await client.saveCurrent(7, { name: 'Overwritten' });
+  await client.writeSlot(7, backup.blob, backup.ampVariants);
+  assert.equal(toHex(amp.presets[7]), toHex(presetFixture(7)));
+  amp.banks.get(0x17).forEach((v, i) => assert.equal(toHex(v), toHex(mixed[i]), `variant ${i}`));
+});
+
+test('beforeWrite sees the preset about to be saved and can stop the save before anything is written', async () => {
+  const { amp, client } = connect();
+  const changes = () => amp.writes.map(chunkOf).filter((c) => c.cmd === 0x01).length;
+  const seen = [];
+  const beforeWrite = async (preset) => {
+    seen.push(preset.name, changes());
+    throw new Error('stopped');
+  };
+  await assert.rejects(client.saveCurrent(2, { name: 'New name', beforeWrite }), /stopped/);
+  assert.deepEqual(seen, [parsePreset(presetFixture(7)).name, 0]);
+  assert.equal(changes(), 0);
+});
+
 test('loading a temporary preset sends what the app sends, in order', async () => {
   const { amp, client } = connect();
   const preset = presetFixture(3);

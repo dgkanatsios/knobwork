@@ -110,7 +110,8 @@ export function withHeader(blob, a, b) {
   return out;
 }
 
-function sameAfterHeader(a, b) {
+// Same data apart from the 2-byte header.
+export function sameAfterHeader(a, b) {
   return a.length === b.length && a.every((x, i) => i < 2 || x === b[i]);
 }
 

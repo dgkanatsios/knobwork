@@ -216,16 +216,16 @@ test('a slot that holds another amp in variant 0 than in 1-14 can be backed up a
   amp.banks.get(0x17).forEach((v, i) => assert.equal(toHex(v), toHex(mixed[i]), `variant ${i}`));
 });
 
-test('beforeWrite sees the preset about to be saved and can stop the save before anything is written', async () => {
+test('beforeWrite sees what is about to be written and can stop a save before anything is written', async () => {
   const { amp, client } = connect();
   const changes = () => amp.writes.map(chunkOf).filter((c) => c.cmd === 0x01).length;
   const seen = [];
-  const beforeWrite = async (preset) => {
-    seen.push(preset.name, changes());
+  const beforeWrite = async ({ blob, ampVariants }) => {
+    seen.push(parsePreset(blob).name, ampVariants.length, changes());
     throw new Error('stopped');
   };
   await assert.rejects(client.saveCurrent(2, { name: 'New name', beforeWrite }), /stopped/);
-  assert.deepEqual(seen, [parsePreset(presetFixture(7)).name, 0]);
+  assert.deepEqual(seen, ['New name', 15, 0]);
   assert.equal(changes(), 0);
 });
 

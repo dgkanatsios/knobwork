@@ -5,7 +5,7 @@ import { Reader } from './codec.js';
 import { ChunkSplitter, Reassembler, frame, parseChunk, splitParts } from './framing.js';
 import { CMD, Requests, SET_SUBS, firmwareText, parseEvent } from './messages.js';
 import { AMP_KNOBS, AMPS, REACTOR_AMP } from './models.js';
-import { LIVE_BANK, TEMP_BANK, TEMP_SLOT, VARIANTS, buildAmpBatch, parseAmp, parsePreset, paramValue, serializePreset, withHeader } from './preset.js';
+import { LIVE_BANK, TEMP_BANK, TEMP_SLOT, VARIANTS, buildAmpBatch, parseAmp, parsePreset, paramValue, sameAfterHeader, serializePreset, withHeader } from './preset.js';
 
 export class TimeoutError extends Error {}
 export class DisconnectedError extends Error {}
@@ -353,13 +353,12 @@ export class ReactorClient {
 
   // Stores the current preset (with its edits) and its amp into a slot, like the app's save, optionally under a new
   // name, then reads the slot back to check it (verify: false skips that). When the target is not the current slot, it
-  // then selects the target, so the stored copy becomes current. beforeWrite gets the preset that was read, just before
-  // the first write; if it throws, nothing is written.
+  // then selects the target, so the stored copy becomes current. beforeWrite: see writeSlot.
   async saveCurrent(slot, { name, verify = true, beforeWrite } = {}) {
     if (!isStoredSlot(slot)) throw new RangeError(`no preset slot ${slot}`);
     const { current, blob, preset, ampVariants } = await this.currentWithAmp();
     const upload = name === undefined || name === preset.name ? blob : serializePreset({ ...preset, name });
-    await this.writeSlot(slot, upload, ampVariants, { verify, beforeWrite: () => beforeWrite?.(preset) });
+    await this.writeSlot(slot, upload, ampVariants, { verify, beforeWrite });
     if (current.slot !== slot) await this.selectPreset(slot);
   }
 
@@ -369,12 +368,13 @@ export class ReactorClient {
     return { slot, blob: await this.presetBlob(slot), ampVariants: await this.ampBank(0x10 + slot) };
   }
 
-  // Writes a preset and its amp variants into a slot (e.g. a backup) and checks them. The amp data is checked before the
-  // preset is written, so that a slot is not left with a new preset and its old amp.
+  // Writes a preset and its amp variants into a slot (e.g. a backup) and checks them. The amp data is checked before
+  // the preset is written, so that a slot is not left with a new preset and its old amp. beforeWrite gets what is about
+  // to be written ({ blob, ampVariants }) just before the first write; if it throws, nothing is written.
   async writeSlot(slot, blob, ampVariants, { verify = true, beforeWrite } = {}) {
     if (!isStoredSlot(slot)) throw new RangeError(`no preset slot ${slot}`);
     ampBankMessages(0x10 + slot, ampVariants);
-    await beforeWrite?.();
+    await beforeWrite?.({ blob, ampVariants });
     await this.uploadPreset(blob, slot);
     await this.uploadAmpBank(0x10 + slot, ampVariants);
     if (verify) await this.verifySlot(slot, blob, ampVariants);
@@ -405,8 +405,8 @@ function checkSlot(slot) {
   if (!(isStoredSlot(slot) || slot === TEMP_SLOT)) throw new RangeError(`no preset slot ${slot}`);
 }
 
-// The messages that write the 15 variants of an amp bank: variant 0 in full, then 1-14 as differences from it. Throws if
-// the data cannot be written.
+// The messages that write the 15 variants of an amp bank: variant 0 in full, then 1-14 as differences from it. Throws
+// if the data cannot be written.
 function ampBankMessages(bank, variants) {
   if (!isWritableBank(bank)) throw new RangeError(`refusing to write amp bank ${bank}`);
   if (!parseAmp(variants[0]).checksumOk) throw new Error('refusing to upload amp data that fails its checksum');
@@ -457,11 +457,6 @@ function checkUpload({ sub, payload, sliced, partSize }) {
   const bank = a === 0x03 ? b : a;
   if (!isWritableBank(bank)) throw new RangeError(`refusing to write amp bank ${hex(bank)}`);
   if (a !== 0x03 && b >= VARIANTS) throw new RangeError(`no amp variant ${b}`);
-}
-
-// Same data apart from the 2-byte header.
-function sameAfterHeader(a, b) {
-  return a.length === b.length && a.every((x, i) => i < 2 || x === b[i]);
 }
 
 function hex(n) {

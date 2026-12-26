@@ -1,6 +1,6 @@
 import {
   AMP_KNOBS, AMPS, BLOCK_CODES, CATEGORIES, MODEL_BY_DSP, REACTOR_AMP, ReactorClient, Requests, TUNER_NOTES,
-  floatToHalf, formatParam, halfToFloat, libraryAmp, modelsIn, paramChoices, parsePreset,
+  floatToHalf, formatParam, halfToFloat, libraryAmp, modelsIn, paramChoices, parsePreset, sameAfterHeader,
 } from '../src/protocol/index.js';
 import { WebBluetoothTransport } from '../src/transport/web-bluetooth.js';
 import { fromPresetFile, toPresetFile } from '../src/preset-file.js';
@@ -29,7 +29,11 @@ const state = {
   plugged: null,
   dragging: null,
   paramFlush: null,
-  lastBackup: null, // what the slot written by the last save held before: { slot, name, blob, ampVariants }
+  // What the slot written by the last save held before: { slot, name, blob, ampVariants, unfinished }. unfinished is
+  // what is being written to that slot ({ blob, ampVariants }), and stays set if that does not finish.
+  lastBackup: null,
+  writing: false, // a slot is being written
+  switches: 0, // how often the amp's own buttons changed the preset
   busy: 0,
 };
 
@@ -210,10 +214,15 @@ function onEvent(e) {
       if (e.states.length && e.states[0].edited !== state.edited) scheduleReload();
       break;
     case 'presetSaved':
+      // The amp's own save wrote the whole slot, so the next save needs a new backup.
+      if (!state.writing && state.lastBackup?.slot === e.slot) state.lastBackup.unfinished = null;
       refreshStored(e.slot);
       scheduleReload();
       break;
     case 'presetSelected':
+      state.switches++;
+      scheduleReload();
+      break;
     case 'ampSelected':
     case 'tap':
       scheduleReload();
@@ -408,12 +417,18 @@ async function changeSetting(name, value) {
 
 // ---------- save, export, import
 
+// Whether two slots' data ({ blob, ampVariants }) are the same, wherever each is stored.
+const sameSlotData = (a, b) => sameAfterHeader(a.blob, b.blob) && a.ampVariants.every((v, i) => sameAfterHeader(v, b.ampVariants[i]));
+
 function openSaveDialog() {
   const dialog = $('#save-dialog');
   const nameInput = $('#save-name');
   const confirmButton = $('#save-confirm');
   const slots = $('#save-slots');
-  let chosen = state.current?.slot < 8 ? state.current.slot : null;
+  // What the dialog is about: the amp's own buttons can switch presets while it is open.
+  const { client, switches } = state;
+  const shownSlot = state.current?.slot;
+  let chosen = shownSlot < 8 ? shownSlot : null;
   nameInput.value = state.preset.name;
   const refresh = () => {
     for (const b of slots.children) {
@@ -434,17 +449,38 @@ function openSaveDialog() {
     if (dialog.returnValue !== 'save' || chosen === null) return;
     const slot = chosen;
     const name = nameInput.value.trim();
+    const last = state.lastBackup;
+    if (last?.unfinished && last.slot !== slot
+      && !confirm(`Writing slot ${last.slot + 1} did not finish. Saving to another slot drops the backup of “${last.name}”. Save anyway?`)) return;
+    const beforeWrite = async (written) => {
+      if ((await client.currentSlot()).slot !== shownSlot || state.switches !== switches) {
+        throw new Error('the amp has switched to another preset, so nothing was saved');
+      }
+      // Keep what the slot holds now, so the save can be undone. The backup from before the last write to this slot
+      // stays if that write left a mix, or if this one only repeats it.
+      const held = await client.backupSlot(slot);
+      const mix = last?.unfinished && !sameSlotData(held, last.unfinished);
+      if (last?.slot !== slot || !(mix || sameSlotData(held, written))) {
+        state.lastBackup = { ...held, name: parsePreset(held.blob).name };
+      }
+      state.lastBackup.unfinished = written;
+      state.writing = true;
+    };
     const saved = await run('Saving', async () => {
-      // Keep what the slot holds now, so the save can be undone; saveCurrent reads the slot back to check it.
-      const backup = await state.client.backupSlot(slot);
-      state.lastBackup = { ...backup, name: parsePreset(backup.blob).name };
-      await state.client.saveCurrent(slot, { name });
-      state.stored[slot] = await state.client.preset(slot);
-      state.slotNames[slot] = state.stored[slot].name;
-      await reloadCurrent();
+      await client.saveCurrent(slot, { name, beforeWrite }); // reads the slot back to check it
+      state.lastBackup.unfinished = null;
       return true;
     });
+    state.writing = false;
     if (saved) toast(`Saved “${name}” to slot ${slot + 1}.`);
+    // On its own, so that a failure here is not reported as a failed save.
+    if (state.client) {
+      await run('Refreshing', async () => {
+        state.stored[slot] = await client.preset(slot);
+        state.slotNames[slot] = state.stored[slot].name;
+        await reloadCurrent();
+      });
+    }
     renderPresets();
     renderEditor();
   };
@@ -477,13 +513,15 @@ async function undoSave() {
   const discard = state.edited && state.current?.slot === b.slot ? ' Unsaved changes to the current preset are discarded.' : '';
   if (!confirm(`Put “${b.name}” back into slot ${b.slot + 1}?${discard}`)) return;
   const done = await run('Putting the old preset back', async () => {
-    await state.client.writeSlot(b.slot, b.blob, b.ampVariants);
+    await state.client.writeSlot(b.slot, b.blob, b.ampVariants, { beforeWrite: (written) => { b.unfinished = written; state.writing = true; } });
+    b.unfinished = null;
     state.stored[b.slot] = parsePreset(b.blob);
     state.slotNames[b.slot] = b.name;
     if (state.current?.slot === b.slot) await state.client.selectPreset(b.slot);
     await reloadCurrent();
     return true;
   });
+  state.writing = false;
   if (done) {
     state.lastBackup = null;
     toast(`Slot ${b.slot + 1} holds “${b.name}” again.`);
@@ -549,8 +587,9 @@ function renderUndo() {
   const b = state.client ? state.lastBackup : null;
   root.hidden = !b;
   if (!b) return root.replaceChildren();
+  const stopped = b.unfinished && !state.writing ? `Writing slot ${b.slot + 1} did not finish. ` : '';
   root.replaceChildren(
-    h('span', { class: 'hint' }, `Before the last save, slot ${b.slot + 1} held “${b.name}”.`),
+    h('span', { class: 'hint' }, `${stopped}Before the last save, slot ${b.slot + 1} held “${b.name}”.`),
     h('div', { class: 'undo-actions' },
       h('button', { onclick: undoSave }, 'Undo save'),
       h('button', { onclick: downloadBackup }, 'Download it')));
@@ -775,7 +814,12 @@ function rerenderBlock(dsp) {
 
 // ---------- wiring
 
-$('#connect').addEventListener('click', () => (state.client ? disconnect() : connect()));
+$('#connect').addEventListener('click', () => {
+  if (!state.client) return connect();
+  // Leaving now would store half of a preset.
+  if (state.writing) return toast('Wait until the preset is written.');
+  return disconnect();
+});
 $('#save').addEventListener('click', () => state.preset && !state.busy && openSaveDialog());
 $('#export').addEventListener('click', exportPreset);
 $('#import').addEventListener('click', () => $('#import-file').click());
@@ -786,9 +830,17 @@ $('#import-file').addEventListener('change', (e) => {
 });
 // The tuner is switched off when the page closes, so the amp is not left in tuner mode (as far as the browser lets the
 // write through before it drops the connection).
-window.addEventListener('beforeunload', () => {
+window.addEventListener('beforeunload', (e) => {
   const { client, transport } = state;
   const off = client && state.tuner.on ? client.send(Requests.setTuner(false)) : Promise.resolve();
+  // The backup of a slot whose write has not finished is lost with this page. Ask first, and stay connected, because
+  // the answer can be to stay.
+  if (state.lastBackup?.unfinished) {
+    e.preventDefault();
+    e.returnValue = '';
+    off.catch(() => {});
+    return;
+  }
   off.catch(() => {}).finally(() => transport?.close());
 });
 

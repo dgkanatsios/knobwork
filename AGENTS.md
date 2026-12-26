@@ -56,7 +56,8 @@ The code talks to a real amplifier that people rely on. A wrong write can overwr
   change parameter values: `buildAmpBatch` rebuilds every variant to check this. Keep that check.
 - **One chunk per write,** and wait for each part's ack before sending the next part.
 - **Saves are backed up and read back.** `saveCurrent()` verifies the slot after writing it, and the app keeps a backup
-  for Undo. Keep both.
+  for Undo. Keep both. If a write does not finish, the backup from before it must survive until that slot is saved or
+  undone.
 - Parameter values on the wire are always 0–1. `ReactorAmp` parameter 0 is written as variant ÷ 14 and read back as
   the variant.
 
